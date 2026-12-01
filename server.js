@@ -6,6 +6,7 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const crypto = require('crypto');
 
 // Hàm lấy thời gian hiện tại chuẩn giờ Việt Nam (UTC+7) bất kể máy chủ Cloud chạy ở múi giờ nào (Render UTC)
 function getVietnamNow() {
@@ -1734,156 +1735,219 @@ app.get('/api/assignments/:id/submissions', (req, res) => {
   res.json({ assignment, studentsStatus: list });
 });
 
-// 6. Học sinh nộp bài / Cập nhật bài nộp
+// Khóa xử lý nộp bài theo từng cặp (assignmentId, studentId) để chống bấm đúp nhiều lần
+const activeSubmissionLocks = new Set();
+
+function safeUnlink(filePath) {
+  if (!filePath) return;
+  try {
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+  } catch (e) {}
+}
+
+function computeFileSha256(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', reject);
+  });
+}
+
+// 6. Học sinh nộp bài / Cập nhật bài nộp (Chống bấm nhiều lần & chống nộp trùng cùng 1 file)
 app.post('/api/submissions', upload.single('submissionFile'), async (req, res) => {
   const { assignmentId, studentId, studentName, content, link } = req.body;
+  const uploadedTempPath = req.file ? req.file.path : null;
 
   if (!assignmentId || !studentId) {
+    safeUnlink(uploadedTempPath);
     return res.status(400).json({ message: "Thiếu thông tin bài tập hoặc học sinh." });
   }
 
-  const db = readDatabase();
-  const assignment = db.assignments.find(a => a.id === assignmentId);
-  const student = db.users.find(u => u.id === studentId);
-
-  if (!assignment) {
-    return res.status(404).json({ message: "Không tìm thấy bài tập." });
+  const lockKey = `${assignmentId}::${studentId}`;
+  if (activeSubmissionLocks.has(lockKey)) {
+    safeUnlink(uploadedTempPath);
+    return res.status(429).json({
+      message: "Bài nộp của bạn đang được tải lên Cloud, vui lòng đợi hoàn tất và không nhấn nộp nhiều lần!"
+    });
   }
 
-  // Bảo mật: Học sinh lớp khác không được phép nộp vào bài của lớp khác
-  if (assignment.targetClass && assignment.targetClass.toUpperCase() !== 'ALL') {
-    if (!student || !student.className || student.className.trim().toUpperCase() !== assignment.targetClass.trim().toUpperCase()) {
-      return res.status(403).json({ message: `Bài tập này chỉ dành riêng cho lớp ${assignment.targetClass}. Bạn không thể nộp bài.` });
+  activeSubmissionLocks.add(lockKey);
+
+  try {
+    const db = readDatabase();
+    const assignment = db.assignments.find(a => a.id === assignmentId);
+    const student = db.users.find(u => u.id === studentId);
+
+    if (!assignment) {
+      safeUnlink(uploadedTempPath);
+      return res.status(404).json({ message: "Không tìm thấy bài tập." });
     }
-  }
 
-  if (!content && !link && !req.file) {
-    return res.status(400).json({ message: "Vui lòng nhập câu trả lời, liên kết hoặc tải lên file bài làm." });
-  }
-
-  const existingIndex = db.submissions.findIndex(
-    s => s.assignmentId === assignmentId && s.studentId === studentId
-  );
-
-  let fileData = null;
-  const targetClassName = assignment.targetClass || (student && student.className ? student.className : 'Chung');
-  const targetSubjectName = assignment.subject || 'MonHoc';
-  const assignmentTitle = assignment.title || 'BaiTap';
-  const studentDisplayName = student ? (student.studentCode || student.username || student.name) : (studentName || 'HocSinh');
-
-  if (req.file) {
-    const rawOriginalName = decodeFileName(req.file.originalname);
-    const prefixedOriginalName = buildStudentSubmissionFilename(rawOriginalName, student, studentName);
-    fileData = {
-      filename: req.file.filename,
-      originalName: prefixedOriginalName,
-      size: req.file.size
-    };
-
-    // Tải ngay lên Cloudflare R2 / Cloudinary lưu trữ đám mây vĩnh viễn (Hỗ trợ tới 100MB)
-    let cloudRes = null;
-    try {
-      cloudRes = await uploadFileToCloud(req.file.path, fileData.originalName, targetClassName, targetSubjectName, req.file.size, assignmentTitle);
-      if (cloudRes && cloudRes.url) {
-        fileData.url = cloudRes.url;
-        fileData.storageKey = cloudRes.key;
-        fileData.provider = cloudRes.provider;
+    // Bảo mật: Học sinh lớp khác không được phép nộp vào bài của lớp khác
+    if (assignment.targetClass && assignment.targetClass.toUpperCase() !== 'ALL') {
+      if (!student || !student.className || student.className.trim().toUpperCase() !== assignment.targetClass.trim().toUpperCase()) {
+        safeUnlink(uploadedTempPath);
+        return res.status(403).json({ message: `Bài tập này chỉ dành riêng cho lớp ${assignment.targetClass}. Bạn không thể nộp bài.` });
       }
-    } catch (e) {
-      console.error("[Storage] Lỗi tải file học sinh:", e.message);
     }
 
-    // Lưu bản sao cục bộ nếu server đang chạy trên máy Mac
-    saveSubmissionLocally({
-      filePath: req.file.path,
-      targetClass: targetClassName,
-      subject: targetSubjectName,
-      studentName: studentDisplayName,
-      originalName: fileData.originalName,
-      assignmentTitle: assignmentTitle
-    });
-    cleanupLocalTempOnCloud(req.file.path, cloudRes);
-  } else if (link || content) {
-    // Nếu học sinh nộp bằng Link (Canva, Figma, Drive...) hoặc Ghi chú:
-    // Tạo tệp lối tắt (.url) trên máy Mac để lưu trữ
-    const tempDir = path.join(BASE_DATA_DIR, 'temp_submissions');
-    if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
+    if (!content && !link && !req.file) {
+      return res.status(400).json({ message: "Vui lòng nhập câu trả lời, liên kết hoặc tải lên file bài làm." });
+    }
 
-    const safeName = studentDisplayName.replace(/[^a-zA-Z0-9_\u00C0-\u024F\u1E00-\u1EFF]/g, '_');
-    const tempFileName = `${Date.now()}_${safeName}_BaiNop_LienKet.url`;
-    const tempFilePath = path.join(tempDir, tempFileName);
+    const existingIndex = db.submissions.findIndex(
+      s => s.assignmentId === assignmentId && s.studentId === studentId
+    );
+    const existingSub = existingIndex >= 0 ? db.submissions[existingIndex] : null;
 
-    const fileContent = `[InternetShortcut]\nURL=${link || ''}\n\n[ThongTinBaiNop]\nMSSV=${student ? (student.studentCode || student.username) : ''}\nHoVaTen=${student ? student.name : ''}\nLop=${targetClassName}\nMon=${targetSubjectName}\nThoiGianNop=${new Date().toLocaleString('vi-VN')}\nLinkBaiLam=${link || ''}\nGhiChu=${content || ''}\n`;
-    fs.writeFileSync(tempFilePath, fileContent, 'utf8');
-
-    saveSubmissionLocally({
-      filePath: tempFilePath,
-      targetClass: targetClassName,
-      subject: targetSubjectName,
-      studentName: studentDisplayName,
-      originalName: `${safeName}_BaiNop_LienKet.url`
-    });
-    try { fs.unlinkSync(tempFilePath); } catch (e) {}
-  }
-
-  const submissionTimestamp = new Date().toISOString();
-
-  if (existingIndex >= 0) {
-    if (db.submissions[existingIndex].grade !== null && db.submissions[existingIndex].grade !== undefined) {
+    if (existingSub && existingSub.grade !== null && existingSub.grade !== undefined) {
+      safeUnlink(uploadedTempPath);
       return res.status(400).json({ message: "Bài tập đã được chấm điểm, bạn không thể nộp lại." });
     }
 
-    db.submissions[existingIndex].content = content ? content.trim() : "";
-    db.submissions[existingIndex].link = link ? link.trim() : "";
-    if (fileData) {
-      db.submissions[existingIndex].file = fileData;
+    let fileData = null;
+    const targetClassName = assignment.targetClass || (student && student.className ? student.className : 'Chung');
+    const targetSubjectName = assignment.subject || 'MonHoc';
+    const assignmentTitle = assignment.title || 'BaiTap';
+    const studentDisplayName = student ? (student.studentCode || student.username || student.name) : (studentName || 'HocSinh');
+
+    if (req.file) {
+      const rawOriginalName = decodeFileName(req.file.originalname);
+      const prefixedOriginalName = buildStudentSubmissionFilename(rawOriginalName, student, studentName);
+      const fileSha256 = await computeFileSha256(req.file.path);
+
+      // Chặn nộp trùng lặp cùng 1 file (kiểm tra mã SHA-256 hoặc tên + dung lượng nếu bản cũ chưa có hash)
+      const prevFile = existingSub && existingSub.file;
+      if (prevFile) {
+        const isSameHash = prevFile.sha256 && prevFile.sha256 === fileSha256;
+        const isSameLegacyFile = !prevFile.sha256 && prevFile.url && prevFile.size === req.file.size && (
+          prevFile.originalName === rawOriginalName ||
+          prevFile.originalName === prefixedOriginalName
+        );
+        if (isSameHash || isSameLegacyFile) {
+          safeUnlink(uploadedTempPath);
+          return res.status(409).json({
+            message: "File này đã được bạn nộp lên Cloud trước đó rồi! Hệ thống không cho phép nộp cùng một file nhiều lần."
+          });
+        }
+      }
+
+      fileData = {
+        filename: req.file.filename,
+        originalName: prefixedOriginalName,
+        size: req.file.size,
+        sha256: fileSha256
+      };
+
+      // Tải ngay lên Cloudflare R2 / Cloudinary lưu trữ đám mây vĩnh viễn (Hỗ trợ tới 100MB)
+      let cloudRes = null;
+      try {
+        cloudRes = await uploadFileToCloud(req.file.path, fileData.originalName, targetClassName, targetSubjectName, req.file.size, assignmentTitle);
+        if (cloudRes && cloudRes.url) {
+          fileData.url = cloudRes.url;
+          fileData.storageKey = cloudRes.key;
+          fileData.provider = cloudRes.provider;
+        }
+      } catch (e) {
+        console.error("[Storage] Lỗi tải file học sinh:", e.message);
+      }
+
+      // Lưu bản sao cục bộ nếu server đang chạy trên máy Mac
+      saveSubmissionLocally({
+        filePath: req.file.path,
+        targetClass: targetClassName,
+        subject: targetSubjectName,
+        studentName: studentDisplayName,
+        originalName: fileData.originalName,
+        assignmentTitle: assignmentTitle
+      });
+      cleanupLocalTempOnCloud(req.file.path, cloudRes);
+    } else if (link || content) {
+      // Nếu học sinh nộp bằng Link (Canva, Figma, Drive...) hoặc Ghi chú:
+      // Tạo tệp lối tắt (.url) trên máy Mac để lưu trữ
+      const tempDir = path.join(BASE_DATA_DIR, 'temp_submissions');
+      if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
+
+      const safeName = studentDisplayName.replace(/[^a-zA-Z0-9_\u00C0-\u024F\u1E00-\u1EFF]/g, '_');
+      const tempFileName = `${Date.now()}_${safeName}_BaiNop_LienKet.url`;
+      const tempFilePath = path.join(tempDir, tempFileName);
+
+      const fileContent = `[InternetShortcut]\nURL=${link || ''}\n\n[ThongTinBaiNop]\nMSSV=${student ? (student.studentCode || student.username) : ''}\nHoVaTen=${student ? student.name : ''}\nLop=${targetClassName}\nMon=${targetSubjectName}\nThoiGianNop=${new Date().toLocaleString('vi-VN')}\nLinkBaiLam=${link || ''}\nGhiChu=${content || ''}\n`;
+      fs.writeFileSync(tempFilePath, fileContent, 'utf8');
+
+      saveSubmissionLocally({
+        filePath: tempFilePath,
+        targetClass: targetClassName,
+        subject: targetSubjectName,
+        studentName: studentDisplayName,
+        originalName: `${safeName}_BaiNop_LienKet.url`
+      });
+      safeUnlink(tempFilePath);
     }
-    db.submissions[existingIndex].submittedAt = submissionTimestamp;
-  } else {
-    const newSubmission = {
-      id: `sub_${Date.now()}`,
-      assignmentId,
-      studentId,
-      studentName: studentDisplayName || studentName || "Học sinh",
-      content: content ? content.trim() : "",
-      link: link ? link.trim() : "",
-      file: fileData,
-      submittedAt: submissionTimestamp,
-      grade: null,
-      feedback: null,
-      gradedAt: null
-    };
-    db.submissions.push(newSubmission);
-  }
 
-  // Ghi nhận thông báo nộp bài có dấu thời gian chính xác
-  const targetAsm = (db.assignments || []).find(a => a.id === assignmentId);
-  if (targetAsm) {
-    const submitNotif = {
-      id: `notif_sub_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`,
-      type: 'STUDENT_SUBMITTED',
-      assignmentId: targetAsm.id,
-      assignmentTitle: targetAsm.title,
-      targetClass: targetClassName,
-      subject: targetSubjectName,
-      studentId,
-      studentName: student ? student.name : studentDisplayName,
-      studentCode: student ? (student.studentCode || student.username) : '',
-      submittedAt: submissionTimestamp,
-      createdAt: submissionTimestamp,
-      readBy: []
-    };
-    if (!db.notifications) db.notifications = [];
-    db.notifications.unshift(submitNotif);
-    if (db.notifications.length > 200) db.notifications = db.notifications.slice(0, 200);
-  }
+    const submissionTimestamp = new Date().toISOString();
 
-  writeDatabase(db);
-  res.json({ 
-    success: true, 
-    message: "Nộp bài tập thành công!",
-    submittedAt: submissionTimestamp
-  });
+    if (existingIndex >= 0) {
+      db.submissions[existingIndex].content = content ? content.trim() : "";
+      db.submissions[existingIndex].link = link ? link.trim() : "";
+      if (fileData) {
+        db.submissions[existingIndex].file = fileData;
+      }
+      db.submissions[existingIndex].submittedAt = submissionTimestamp;
+    } else {
+      const newSubmission = {
+        id: `sub_${Date.now()}`,
+        assignmentId,
+        studentId,
+        studentName: studentDisplayName || studentName || "Học sinh",
+        content: content ? content.trim() : "",
+        link: link ? link.trim() : "",
+        file: fileData,
+        submittedAt: submissionTimestamp,
+        grade: null,
+        feedback: null,
+        gradedAt: null
+      };
+      db.submissions.push(newSubmission);
+    }
+
+    // Ghi nhận thông báo nộp bài có dấu thời gian chính xác
+    const targetAsm = (db.assignments || []).find(a => a.id === assignmentId);
+    if (targetAsm) {
+      const submitNotif = {
+        id: `notif_sub_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`,
+        type: 'STUDENT_SUBMITTED',
+        assignmentId: targetAsm.id,
+        assignmentTitle: targetAsm.title,
+        targetClass: targetClassName,
+        subject: targetSubjectName,
+        studentId,
+        studentName: student ? student.name : studentDisplayName,
+        studentCode: student ? (student.studentCode || student.username) : '',
+        submittedAt: submissionTimestamp,
+        createdAt: submissionTimestamp,
+        readBy: []
+      };
+      if (!db.notifications) db.notifications = [];
+      db.notifications.unshift(submitNotif);
+      if (db.notifications.length > 200) db.notifications = db.notifications.slice(0, 200);
+    }
+
+    writeDatabase(db);
+    return res.json({
+      success: true,
+      message: "Nộp bài tập thành công!",
+      submittedAt: submissionTimestamp
+    });
+  } catch (err) {
+    safeUnlink(uploadedTempPath);
+    console.error("[Submission Error]:", err.message);
+    return res.status(500).json({ message: "Lỗi máy chủ khi xử lý nộp bài: " + err.message });
+  } finally {
+    activeSubmissionLocks.delete(lockKey);
+  }
 });
 
 // 7. Giáo viên chấm điểm (Bảo mật: Chỉ giáo viên tạo bài mới được chấm)

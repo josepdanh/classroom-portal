@@ -1457,7 +1457,7 @@
           <h3 id="submit-modal-title" class="font-bold text-slate-900 text-lg">Nộp Bài Tập</h3>
           <p id="submit-modal-due" class="text-xs text-slate-500 mt-0.5"></p>
         </div>
-        <button onclick="closeModal('modal-submit-assignment')" class="text-slate-400 hover:text-slate-600 text-xl font-bold">&times;</button>
+        <button id="btn-close-submit-modal" type="button" onclick="if(!isSubmittingAssignment) closeModal('modal-submit-assignment')" class="text-slate-400 hover:text-slate-600 text-xl font-bold">&times;</button>
       </div>
 
       <form onsubmit="handleSubmitAssignment(event)" class="p-6 space-y-4">
@@ -1479,9 +1479,26 @@
           <p id="submit-existing-file-note" class="text-xs text-amber-600 mt-1 hidden"></p>
         </div>
 
+        <!-- Thanh trạng thái chờ tải file lên Cloud (Chống học sinh nhấn nhiều lần) -->
+        <div id="submit-upload-progress" class="hidden p-3.5 rounded-xl bg-amber-50 border border-amber-200 space-y-2">
+          <div class="flex items-center justify-between text-xs font-bold text-amber-900">
+            <span id="submit-progress-text" class="flex items-center gap-2">
+              <i class="fa-solid fa-spinner fa-spin text-teal-600"></i>
+              Đang tải file vào Cloud, vui lòng đợi...
+            </span>
+            <span id="submit-progress-percent" class="font-mono text-teal-700">0%</span>
+          </div>
+          <div class="w-full h-2 bg-amber-100 rounded-full overflow-hidden">
+            <div id="submit-progress-bar" class="h-full bg-teal-600 transition-all duration-200 rounded-full" style="width: 0%"></div>
+          </div>
+          <p class="text-[11px] text-amber-700">
+            <i class="fa-solid fa-circle-info mr-1"></i> Hệ thống đang lưu file lên đám mây. Vui lòng giữ nguyên cửa sổ và <b>không bấm nút nhiều lần</b> cho đến khi có thông báo thành công.
+          </p>
+        </div>
+
         <div class="pt-4 border-t border-slate-100 flex justify-end space-x-3">
-          <button type="button" onclick="closeModal('modal-submit-assignment')" class="px-4 py-2 rounded-xl border border-slate-300 text-slate-600 hover:bg-slate-50 text-sm font-medium">Hủy</button>
-          <button type="submit" class="px-5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-sm font-semibold shadow-md shadow-teal-100">Xác Nhận Nộp Bài</button>
+          <button id="btn-cancel-submit" type="button" onclick="if(!isSubmittingAssignment) closeModal('modal-submit-assignment')" class="px-4 py-2 rounded-xl border border-slate-300 text-slate-600 hover:bg-slate-50 text-sm font-medium disabled:opacity-50 disabled:cursor-not-allowed">Hủy</button>
+          <button id="btn-submit-assignment" type="submit" class="px-5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-sm font-semibold shadow-md shadow-teal-100 disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-2">Xác Nhận Nộp Bài</button>
         </div>
       </form>
     </div>
@@ -7569,7 +7586,45 @@
       }).join('');
     }
 
+    let isSubmittingAssignment = false;
+
+    function setSubmitModalLoading(loading, percent = 0, statusText = '') {
+      isSubmittingAssignment = loading;
+      const btnSubmit = document.getElementById('btn-submit-assignment');
+      const btnCancel = document.getElementById('btn-cancel-submit');
+      const btnClose = document.getElementById('btn-close-submit-modal');
+      const fileInput = document.getElementById('submit-file');
+      const progressBox = document.getElementById('submit-upload-progress');
+      const progressText = document.getElementById('submit-progress-text');
+      const progressPercent = document.getElementById('submit-progress-percent');
+      const progressBar = document.getElementById('submit-progress-bar');
+
+      if (btnSubmit) {
+        btnSubmit.disabled = loading;
+        btnSubmit.innerHTML = loading
+          ? `<i class="fa-solid fa-spinner fa-spin"></i> Đang tải lên Cloud...`
+          : `Xác Nhận Nộp Bài`;
+      }
+      if (btnCancel) btnCancel.disabled = loading;
+      if (btnClose) btnClose.disabled = loading;
+      if (fileInput) fileInput.disabled = loading;
+
+      if (progressBox) {
+        if (loading) {
+          progressBox.classList.remove('hidden');
+          if (statusText && progressText) {
+            progressText.innerHTML = `<i class="fa-solid fa-spinner fa-spin text-teal-600"></i> ${escapeHtml(statusText)}`;
+          }
+          if (progressPercent) progressPercent.textContent = `${percent}%`;
+          if (progressBar) progressBar.style.width = `${percent}%`;
+        } else {
+          progressBox.classList.add('hidden');
+        }
+      }
+    }
+
     function openSubmitModal(asmId, title, dueText, isUpdate = false) {
+      if (isSubmittingAssignment) return;
       document.getElementById('submit-assignment-id').value = asmId;
       document.getElementById('submit-modal-title').textContent = isUpdate ? `Cập Nhật Bài Nộp: ${title}` : `Nộp Bài: ${title}`;
       document.getElementById('submit-modal-due').textContent = `Hạn chót: ${dueText}`;
@@ -7580,11 +7635,12 @@
       document.getElementById('submit-content').value = (sub && sub.content) ? sub.content : '';
       document.getElementById('submit-link').value = (sub && sub.link) ? sub.link : '';
       document.getElementById('submit-file').value = '';
+      setSubmitModalLoading(false);
 
       const note = document.getElementById('submit-existing-file-note');
       if (sub && sub.file) {
         note.classList.remove('hidden');
-        note.textContent = `File đã nộp trước đó: ${sub.file.originalName}. (Chọn file mới nếu muốn thay thế)`;
+        note.textContent = `File đã nộp trước đó: ${sub.file.originalName}. (Chỉ chọn file mới nếu đã chỉnh sửa nội dung khác)`;
       } else {
         note.classList.add('hidden');
       }
@@ -7595,19 +7651,37 @@
 
     async function handleSubmitAssignment(e) {
       e.preventDefault();
+      if (isSubmittingAssignment) {
+        showToast("Hệ thống đang tải bài làm lên Cloud, vui lòng đợi hoàn tất!", "warning");
+        return;
+      }
+
       const asmId = document.getElementById('submit-assignment-id').value;
       const content = document.getElementById('submit-content').value.trim();
       const link = document.getElementById('submit-link').value.trim();
       const fileInput = document.getElementById('submit-file');
+      const selectedFile = fileInput.files && fileInput.files[0] ? fileInput.files[0] : null;
 
-      if (!content && !link && (!fileInput.files || fileInput.files.length === 0)) {
+      if (!content && !link && !selectedFile) {
         showToast("Vui lòng nhập nội dung, dán link hoặc chọn file đính kèm!", "warning");
         return;
       }
 
-      if (fileInput.files && fileInput.files[0] && fileInput.files[0].size > 100 * 1024 * 1024) {
+      if (selectedFile && selectedFile.size > 100 * 1024 * 1024) {
         showToast("Tệp tin vượt quá 100MB. Với các file quá nặng trên 100MB, vui lòng dán Link Google Drive/OneDrive vào ô liên kết!", "warning");
         return;
+      }
+
+      // Chặn nhanh trên trình duyệt nếu chọn lại đúng file đã nộp (cùng dung lượng và trùng đuôi tên)
+      const asm = assignmentsData.find(a => a.id === asmId);
+      const prevFile = asm && asm.mySubmission ? asm.mySubmission.file : null;
+      if (selectedFile && prevFile && prevFile.url && prevFile.size === selectedFile.size) {
+        const prevOrig = (prevFile.originalName || '').toLowerCase();
+        const pickedName = selectedFile.name.toLowerCase();
+        if (prevOrig === pickedName || prevOrig.endsWith(`-${pickedName}`) || prevOrig.endsWith(`_${pickedName}`)) {
+          showToast("File này đã được bạn nộp lên Cloud trước đó rồi! Không thể nộp trùng cùng một file.", "warning");
+          return;
+        }
       }
 
       const formData = new FormData();
@@ -7616,28 +7690,57 @@
       formData.append('studentName', currentUser.name);
       formData.append('content', content);
       formData.append('link', link);
-      if (fileInput.files[0]) {
-        formData.append('submissionFile', fileInput.files[0]);
+      if (selectedFile) {
+        formData.append('submissionFile', selectedFile);
       }
 
-      try {
-        const res = await fetch('/api/submissions', {
-          method: 'POST',
-          body: formData
-        });
-        const data = await res.json();
+      setSubmitModalLoading(true, 0, selectedFile ? "Đang tải file lên máy chủ & Cloud, vui lòng đợi..." : "Đang gửi bài làm, vui lòng đợi...");
 
-        if (!res.ok) {
-          showToast(data.message || "Lỗi khi nộp bài", "error");
+      try {
+        const result = await new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open('POST', '/api/submissions', true);
+
+          xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable && selectedFile) {
+              const pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+              const msg = pct >= 99
+                ? "Đã tải file xong, đang đợi lưu vào Cloud... Vui lòng chờ hoàn tất!"
+                : `Đang tải file lên Cloud (${pct}%), vui lòng đợi...`;
+              setSubmitModalLoading(true, pct, msg);
+            }
+          };
+
+          xhr.upload.onload = () => {
+            if (selectedFile) {
+              setSubmitModalLoading(true, 100, "Đang hoàn tất lưu file vào Cloud, vui lòng đợi...");
+            }
+          };
+
+          xhr.onload = () => {
+            let parsed = {};
+            try { parsed = JSON.parse(xhr.responseText || '{}'); } catch (err) {}
+            resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, data: parsed });
+          };
+
+          xhr.onerror = () => reject(new Error("Network error"));
+          xhr.send(formData);
+        });
+
+        if (!result.ok) {
+          showToast(result.data.message || "Lỗi khi nộp bài", "error");
           return;
         }
 
-        const timeStr = data.submittedAt ? formatFullDateTime(data.submittedAt) : new Date().toLocaleTimeString('vi-VN');
+        const timeStr = result.data.submittedAt ? formatFullDateTime(result.data.submittedAt) : new Date().toLocaleTimeString('vi-VN');
         showToast(`Nộp bài tập thành công lúc ${timeStr}!`, "success");
+        setSubmitModalLoading(false);
         closeModal('modal-submit-assignment');
         loadStudentData();
       } catch (err) {
         showToast("Lỗi kết nối khi nộp bài!", "error");
+      } finally {
+        setSubmitModalLoading(false);
       }
     }
 
