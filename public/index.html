@@ -399,9 +399,6 @@
             <button onclick="openCloudFolder('local')" title="Mở thư mục bài nộp trên máy Mac" class="admin-only hidden px-3.5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl shadow-sm transition flex items-center justify-center gap-1.5 text-xs">
               <i class="fa-solid fa-folder-open text-sm"></i> Mở Thư Mục Mac
             </button>
-            <a href="/api/admin/download-all-submissions-zip" title="Tải toàn bộ bài nộp của tất cả các lớp về máy Mac dạng file ZIP" class="admin-only hidden px-3.5 py-2.5 bg-indigo-700 hover:bg-indigo-800 text-white font-semibold rounded-xl shadow-sm transition flex items-center justify-center gap-1.5 text-xs">
-              <i class="fa-solid fa-cloud-arrow-down text-sm"></i> Tải Bài Nộp (.ZIP)
-            </a>
             <button onclick="openCreateLessonPlanModal()" class="px-4 py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-semibold rounded-xl shadow-sm transition flex items-center justify-center gap-2 text-sm">
               <i class="fa-solid fa-file-circle-plus"></i> Soạn Giáo Án
             </button>
@@ -1011,8 +1008,11 @@
           </div>
           <p id="sync-mac-cloud-text">Máy chủ hiện tại chạy trên Linux Cloud nên không thể ghi file trực tiếp vào ổ cứng máy Mac của bạn.</p>
           <div class="flex items-center gap-2 pt-1 flex-wrap">
-            <a href="/api/admin/download-all-submissions-zip" class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg inline-flex items-center gap-1.5 transition">
-              <i class="fa-solid fa-file-zipper"></i> Tải bài nộp dạng ZIP về Mac
+            <a href="https://dash.cloudflare.com" target="_blank" class="px-3 py-1.5 bg-orange-500 hover:bg-orange-600 text-white font-semibold rounded-lg inline-flex items-center gap-1.5 transition">
+              <i class="fa-solid fa-cloud"></i> Mở Cloudflare R2
+            </a>
+            <a href="https://console.cloudinary.com" target="_blank" class="px-3 py-1.5 bg-sky-600 hover:bg-sky-700 text-white font-semibold rounded-lg inline-flex items-center gap-1.5 transition">
+              <i class="fa-solid fa-cloud"></i> Mở Cloudinary
             </a>
             <button onclick="navigator.clipboard.writeText('npm run sync-mac'); showToast('Đã sao chép: npm run sync-mac', 'success');" class="px-3 py-1.5 bg-white border border-amber-300 text-amber-900 hover:bg-amber-100 font-semibold rounded-lg inline-flex items-center gap-1.5 transition">
               <i class="fa-regular fa-copy"></i> Copy lệnh "npm run sync-mac"
@@ -1346,12 +1346,9 @@
           <p id="grading-modal-subtitle" class="text-xs text-slate-500 mt-0.5"></p>
         </div>
         <div class="flex items-center gap-2.5 flex-wrap">
-          <button type="button" onclick="batchDownloadSubmissions()" class="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 rounded-xl text-xs font-bold shadow-sm transition flex items-center gap-1.5" title="Tải trực tiếp từng bài thi của học sinh qua trình duyệt">
+          <button type="button" onclick="batchDownloadSubmissions()" class="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 rounded-xl text-xs font-bold shadow-sm transition flex items-center gap-1.5" title="Tải trực tiếp từng bài thi của học sinh qua trình duyệt (không tốn băng thông Render)">
             <i class="fa-solid fa-cloud-arrow-down text-indigo-600"></i> Tải Trực Tiếp Từng File
           </button>
-          <a id="grading-modal-download-zip" href="#" target="_blank" class="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-sm transition flex items-center gap-1.5" title="Tải toàn bộ bài nộp nén trong 1 file ZIP">
-            <i class="fa-solid fa-file-zipper"></i> Tải Về Máy Tính (.ZIP)
-          </a>
           <button type="button" onclick="saveAllInlineGrades()" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-sm transition flex items-center gap-1.5">
             <i class="fa-solid fa-floppy-disk"></i> Lưu Tất Cả Điểm
           </button>
@@ -6516,13 +6513,7 @@
         const modalTitle = isExaminer ? `Lưu Trữ & Kiểm Tra Bài Thi: ${data.assignment.title}` : data.assignment.title;
         document.getElementById('grading-modal-title').textContent = modalTitle;
         const targetClassText = (!data.assignment.targetClass || data.assignment.targetClass === 'ALL') ? 'Tất cả các lớp' : `Lớp ${data.assignment.targetClass}`;
-        const zipBtn = `<a href="/api/assignments/${data.assignment.id}/download-all-zip?teacherId=${encodeURIComponent(currentUser.id)}" class="ml-2 inline-flex items-center gap-1.5 px-3 py-1 ${isExaminer ? 'bg-purple-600 text-white hover:bg-purple-700' : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-700'} font-bold rounded-lg text-xs border ${isExaminer ? 'border-purple-600' : 'border-indigo-200'} transition shadow-xs"><i class="fa-solid fa-file-zipper"></i> Tải toàn bộ bài nộp (.ZIP)</a>`;
-        document.getElementById('grading-modal-subtitle').innerHTML = `Giao cho: <b>${targetClassText}</b> (Môn: ${escapeHtml(data.assignment.subject || '-')}) | Hạn nộp: ${formatDate(data.assignment.dueDate)} ${zipBtn}`;
-
-        const topZipBtn = document.getElementById('grading-modal-download-zip');
-        if (topZipBtn) {
-          topZipBtn.href = `/api/assignments/${data.assignment.id}/download-all-zip?teacherId=${encodeURIComponent(currentUser.id)}`;
-        }
+        document.getElementById('grading-modal-subtitle').innerHTML = `Giao cho: <b>${targetClassText}</b> (Môn: ${escapeHtml(data.assignment.subject || '-')}) | Hạn nộp: ${formatDate(data.assignment.dueDate)}`;
 
         const tbody = document.getElementById('grading-table-body');
         tbody.innerHTML = data.studentsStatus.map((item, idx) => {
@@ -6668,7 +6659,8 @@
         const studentCode = s.studentCode || s.username || '';
         const studentName = (s.name || sub.studentName || 'HocSinh').replace(/[/\\?%*:|"<>]/g, '_');
         const origName = (sub.file.originalName || sub.file.filename || 'bai-nop.rar').replace(/[/\\?%*:|"<>]/g, '_');
-        const finalName = studentCode ? `${studentCode}_${studentName}_${origName}` : `${studentName}_${origName}`;
+        const alreadyPrefixed = studentCode && origName.toLowerCase().startsWith(studentCode.toLowerCase());
+        const finalName = alreadyPrefixed ? origName : (studentCode ? `${studentCode}-${studentName}-${origName}` : `${studentName}-${origName}`);
 
         setTimeout(() => {
           const downloadUrl = `/api/download-submission/${sub.id}?name=${encodeURIComponent(finalName)}`;

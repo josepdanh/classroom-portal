@@ -53,6 +53,37 @@ function sanitizeFolderName(name) {
   return name.trim().replace(/[/\\?%*:|"<>]/g, '_');
 }
 
+// Tạo tên file có tiền tố MSSV-HoVaTen ở đầu khi học sinh nộp bài
+function buildStudentSubmissionFilename(originalName, student, fallbackName = '') {
+  const rawOrig = (originalName || 'bai_nop').trim();
+  const rawCode = (student && (student.studentCode || student.username))
+    ? String(student.studentCode || student.username).trim()
+    : '';
+  const rawName = (student && student.name)
+    ? String(student.name).trim()
+    : (fallbackName ? String(fallbackName).trim() : '');
+
+  const cleanPart = (val) => val.replace(/[/\\?%*:|"<>]/g, '_').replace(/\s+/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '');
+  const cleanCode = cleanPart(rawCode);
+  const cleanName = cleanPart(rawName);
+
+  let prefix = '';
+  if (cleanCode && cleanName && cleanCode.toLowerCase() !== cleanName.toLowerCase()) {
+    prefix = `${cleanCode}-${cleanName}`;
+  } else {
+    prefix = cleanCode || cleanName;
+  }
+
+  if (!prefix) return rawOrig;
+
+  const lowerOrig = rawOrig.toLowerCase();
+  const lowerPrefix = prefix.toLowerCase();
+  if (lowerOrig.startsWith(`${lowerPrefix}-`) || lowerOrig.startsWith(`${lowerPrefix}_`)) {
+    return rawOrig;
+  }
+  return `${prefix}-${rawOrig}`;
+}
+
 // Hàm lưu trữ bài tập cục bộ trên máy Mac (chỉ chạy trên máy cục bộ, bỏ qua trên Cloud để tiết kiệm đĩa)
 function saveSubmissionLocally({ filePath, targetClass, subject, studentName, originalName, assignmentTitle }) {
   if (IS_CLOUD_SERVER || !filePath || !fs.existsSync(filePath)) return;
@@ -68,7 +99,12 @@ function saveSubmissionLocally({ filePath, targetClass, subject, studentName, or
     if (!fs.existsSync(destFolder)) {
       fs.mkdirSync(destFolder, { recursive: true });
     }
-    const destFilePath = path.join(destFolder, `${cleanStudent}_${cleanOriginal}`);
+    const alreadyPrefixed = cleanStudent && (
+      cleanOriginal.toLowerCase().startsWith(`${cleanStudent.toLowerCase()}-`) ||
+      cleanOriginal.toLowerCase().startsWith(`${cleanStudent.toLowerCase()}_`)
+    );
+    const finalLocalName = alreadyPrefixed ? cleanOriginal : `${cleanStudent}_${cleanOriginal}`;
+    const destFilePath = path.join(destFolder, finalLocalName);
     fs.copyFileSync(filePath, destFilePath);
   } catch (err) {}
 }
@@ -334,8 +370,8 @@ async function uploadFileToR2(filePath, originalName, className, subjectName, as
     const cleanSubject = sanitizeFolderName(subjectName || 'MonHoc');
     const cleanAssignment = assignmentTitle ? sanitizeFolderName(assignmentTitle) : '';
     const ext = path.extname(originalName || filePath);
-    const base = path.basename(originalName || filePath, ext).replace(/[^a-zA-Z0-9_\u00C0-\u024F\u1E00-\u1EFF]/g, '_');
-    const uniqueName = `${Date.now()}_${base}${ext}`;
+    const base = path.basename(originalName || filePath, ext).replace(/[^a-zA-Z0-9_\-\u00C0-\u024F\u1E00-\u1EFF]/g, '_');
+    const uniqueName = `${base}_${Date.now()}${ext}`;
     const key = cleanAssignment 
       ? `educlass_submissions/${cleanClass}/${cleanSubject}/${cleanAssignment}/${uniqueName}`
       : `educlass_submissions/${cleanClass}/${cleanSubject}/${uniqueName}`;
@@ -376,13 +412,16 @@ async function uploadFileToCloudinary(filePath, originalName, className, subject
       ? `educlass_submissions/${cleanClass}/${cleanSubject}/${cleanAssignment}`
       : `educlass_submissions/${cleanClass}/${cleanSubject}`;
 
+    const ext = path.extname(originalName || filePath);
+    const base = path.basename(originalName || filePath, ext).replace(/[^a-zA-Z0-9_\-\u00C0-\u024F\u1E00-\u1EFF]/g, '_');
     const result = await cloudinary.uploader.upload(filePath, {
       resource_type: 'raw',
       type: 'upload',
       access_mode: 'public',
       folder: folder,
       use_filename: true,
-      unique_filename: true
+      unique_filename: true,
+      filename_override: `${base}${ext}`
     });
     console.log(`[Cloudinary] ☁️ Đã lưu file lên Cloudinary: ${result.secure_url}`);
     return { url: result.secure_url, key: result.public_id, provider: 'cloudinary' };
@@ -1731,9 +1770,11 @@ app.post('/api/submissions', upload.single('submissionFile'), async (req, res) =
   const studentDisplayName = student ? (student.studentCode || student.username || student.name) : (studentName || 'HocSinh');
 
   if (req.file) {
+    const rawOriginalName = decodeFileName(req.file.originalname);
+    const prefixedOriginalName = buildStudentSubmissionFilename(rawOriginalName, student, studentName);
     fileData = {
       filename: req.file.filename,
-      originalName: decodeFileName(req.file.originalname),
+      originalName: prefixedOriginalName,
       size: req.file.size
     };
 
@@ -3741,296 +3782,60 @@ app.get('/api/file-text/:filename', async (req, res) => {
   return res.status(404).json({ error: "Tệp tin không tồn tại." });
 });
 
-// 8d. Tải toàn bộ bài nộp của 1 bài tập dưới dạng file ZIP (Streaming qua Archiver - Siêu nhẹ < 15MB RAM, chống sập Render)
-app.get('/api/assignments/:id/download-all-zip', async (req, res) => {
-  const { id } = req.params;
-  const { teacherId } = req.query;
-  const db = readDatabase();
-
-  const asm = (db.assignments || []).find(a => a.id === id);
-  if (!asm) {
-    return res.status(404).send("Bài tập không tồn tại.");
+// Thông báo khi chức năng nén/tải ZIP qua máy chủ đã được đóng để tiết kiệm 100% băng thông Render
+function sendZipDisabledNotice(req, res) {
+  if (req.headers.accept && req.headers.accept.includes('application/json')) {
+    return res.status(410).json({
+      success: false,
+      message: "Chức năng tải file ZIP đã được đóng để tiết kiệm băng thông Render. Vui lòng tải trực tiếp từ Cloudflare R2 / Cloudinary hoặc dùng nút 'Tải Trực Tiếp Từng File'."
+    });
   }
+  return res.status(410).send(`
+    <!DOCTYPE html>
+    <html lang="vi">
+    <head>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0">
+      <title>Đã Đóng Tải ZIP - EduClass</title>
+      <script src="https://cdn.tailwindcss.com"></script>
+      <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    </head>
+    <body class="bg-slate-100 flex items-center justify-center min-h-screen p-4 font-sans">
+      <div class="bg-white max-w-lg w-full p-8 rounded-2xl shadow-xl text-center space-y-4 border border-slate-200">
+        <div class="w-16 h-16 bg-indigo-100 text-indigo-600 rounded-2xl flex items-center justify-center mx-auto text-2xl shadow-sm">
+          <i class="fa-solid fa-cloud-arrow-down"></i>
+        </div>
+        <h2 class="text-xl font-bold text-slate-800">Chức Năng Tải ZIP Đã Được Đóng</h2>
+        <p class="text-sm text-slate-600 leading-relaxed">
+          Hệ thống đã đóng tính năng nén & tải file <b>.ZIP</b> qua Render để bảo toàn 100% hạn mức 5 GB băng thông miễn phí của máy chủ.
+        </p>
+        <div class="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-800 text-left space-y-1.5">
+          <div class="font-bold flex items-center gap-1.5"><i class="fa-solid fa-circle-check text-emerald-600"></i> Cách tải bài nộp nhanh & không tốn băng thông Render:</div>
+          <div>1. Truy cập trực tiếp <b>Cloudflare R2</b> hoặc <b>Cloudinary</b> để tải toàn bộ file (mỗi file đều đã được tự động gắn sẵn <b>MSSV-HoVaTen</b> ở đầu tên file).</div>
+          <div>2. Hoặc dùng nút <b>"Tải Trực Tiếp Từng File"</b> trong bảng chấm điểm (chuyển hướng thẳng sang Cloud).</div>
+        </div>
+        <div class="pt-2 flex items-center justify-center gap-2 flex-wrap">
+          <a href="https://dash.cloudflare.com" target="_blank" class="px-4 py-2 rounded-xl bg-orange-500 hover:bg-orange-600 text-white font-semibold text-xs shadow-sm transition inline-flex items-center gap-1.5">
+            <i class="fa-solid fa-cloud"></i> Mở Cloudflare R2
+          </a>
+          <a href="https://console.cloudinary.com" target="_blank" class="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-semibold text-xs shadow-sm transition inline-flex items-center gap-1.5">
+            <i class="fa-solid fa-cloud"></i> Mở Cloudinary
+          </a>
+          <button onclick="window.history.back()" class="px-4 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-700 font-semibold text-xs transition inline-flex items-center gap-1.5">
+            <i class="fa-solid fa-arrow-left"></i> Quay lại
+          </button>
+        </div>
+      </div>
+    </body>
+    </html>
+  `);
+}
 
-  // Bảo vệ: Chỉ người tạo, Admin hoặc Phòng Khảo Thí được cấp quyền mới được tải zip
-  if (teacherId && asm.createdBy && asm.createdBy !== teacherId) {
-    const user = (db.users || []).find(u => u.id === teacherId);
-    const isDanhOrAdmin = user && (user.isAdmin || (user.name && user.name.toLowerCase().includes('công danh')));
-    const isExaminer = user && (user.isExaminer || (user.username && user.username.toLowerCase() === 'phongkhaothi'));
-    const isSharedWithExaminer = asm.isArchivedForExaminer === true || 
-      (Array.isArray(asm.sharedWith) && (asm.sharedWith.includes(teacherId) || asm.sharedWith.includes('u_phongkhaothi')));
+// 8d. Đã đóng API tải ZIP từng bài tập để tránh tốn băng thông Render
+app.get('/api/assignments/:id/download-all-zip', sendZipDisabledNotice);
 
-    if (!isDanhOrAdmin && !(isExaminer && isSharedWithExaminer)) {
-      return res.status(403).send("Bạn không có quyền tải toàn bộ bài nộp của bài tập này.");
-    }
-  }
-
-  const allSubs = (db.submissions || []).filter(s => s.assignmentId === id);
-  if (allSubs.length === 0) {
-    return res.status(400).send("Chưa có học sinh nào nộp bài cho bài tập này.");
-  }
-
-  // Deduplicate: Lọc bài nộp để mỗi sinh viên chỉ có 1 bài nộp hợp lệ và mới nhất (loại bỏ bài bấm trùng lặp 2-3 lần)
-  const studentSubMap = {};
-  for (const s of allSubs) {
-    const existing = studentSubMap[s.studentId];
-    if (!existing) {
-      studentSubMap[s.studentId] = s;
-    } else {
-      const curHasFile = !!(existing.file && (existing.file.storageKey || existing.file.url || existing.file.filename));
-      const newHasFile = !!(s.file && (s.file.storageKey || s.file.url || s.file.filename));
-      if (!curHasFile && newHasFile) {
-        studentSubMap[s.studentId] = s;
-      } else if (newHasFile && new Date(s.submittedAt) > new Date(existing.submittedAt)) {
-        studentSubMap[s.studentId] = s;
-      }
-    }
-  }
-  const submissions = Object.values(studentSubMap);
-
-  const { ZipArchive } = require('archiver');
-  const cleanClass = sanitizeFolderName(asm.targetClass || 'Chung');
-  const cleanSubject = sanitizeFolderName(asm.subject || 'MonHoc');
-  const cleanAssignment = sanitizeFolderName(asm.title || 'BaiTap');
-  const folderPath = `${cleanClass}/${cleanSubject}/${cleanAssignment}`;
-
-  const dateStr = new Date().toISOString().split('T')[0];
-  const zipFileName = `BaiNop_${cleanClass}_${cleanSubject}_${cleanAssignment}_${dateStr}.zip`;
-
-  // Thiết lập HTTP Header cho Streaming ZIP
-  res.set({
-    'Content-Type': 'application/zip',
-    'Content-Disposition': `attachment; filename="${encodeURIComponent(zipFileName)}"`,
-    'Cache-Control': 'no-cache'
-  });
-
-  // zlib level: 0 (Store mode: không nén lại các file RAR đã nén sẵn, tăng tốc 10x và giảm 100% nghẽn CPU)
-  const archive = new ZipArchive({ zlib: { level: 0 } });
-  archive.on('error', (err) => {
-    console.error('[Archiver Zip Error]:', err.message);
-  });
-  archive.pipe(res);
-
-  const summaryRows = [];
-
-  for (let i = 0; i < submissions.length; i++) {
-    const sub = submissions[i];
-    const student = (db.users || []).find(u => u.id === sub.studentId);
-    const studentCode = student ? (student.studentCode || student.username || '') : '';
-    const studentName = student ? student.name : (sub.studentName || 'HocSinh');
-    const safeStudentName = studentName.replace(/[/\\?%*:|"<>]/g, '_');
-    const prefix = studentCode ? `${studentCode}_${safeStudentName}` : safeStudentName;
-
-    if (sub.file && (sub.file.filename || sub.file.originalName)) {
-      const origName = sub.file.originalName || sub.file.filename;
-      const safeOrigName = origName.replace(/[/\\?%*:|"<>]/g, '_');
-      const entryName = `${folderPath}/${prefix}_${safeOrigName}`;
-      let fileAdded = false;
-
-      // 1. Kiểm tra ổ cứng cục bộ
-      const localPath = path.join(UPLOAD_DIR, sub.file.filename);
-      if (fs.existsSync(localPath)) {
-        try {
-          archive.file(localPath, { name: entryName });
-          fileAdded = true;
-          summaryRows.push({ code: studentCode, name: studentName, file: `${prefix}_${safeOrigName}`, status: 'Thành công (Local)' });
-        } catch (e) {}
-      }
-
-      // 2. Kiểm tra Cloudflare R2 hoặc Cloudinary (Stream tuần tự, chờ xong từng file)
-      if (!fileAdded) {
-        const fileSource = await resolveFileSource(sub.file.filename || sub.file.originalName, db);
-        if (fileSource) {
-          if (fileSource.type === 'r2' && r2Client) {
-            let r2Key = fileSource.r2Key;
-            let r2Res = null;
-            try {
-              r2Res = await r2Client.send(new GetObjectCommand({ Bucket: R2_BUCKET_NAME, Key: r2Key }));
-            } catch (err) {
-              // Auto-heal: Tìm file thực tế trên R2 theo mã SV
-              try {
-                const listRes = await r2Client.send(new ListObjectsV2Command({
-                  Bucket: R2_BUCKET_NAME,
-                  Prefix: 'educlass_submissions/'
-                }));
-                const realObj = (listRes.Contents || []).find(c => {
-                  const k = c.Key || '';
-                  return studentCode && k.toUpperCase().includes(studentCode.toUpperCase());
-                });
-                if (realObj) {
-                  r2Key = realObj.Key;
-                  r2Res = await r2Client.send(new GetObjectCommand({ Bucket: R2_BUCKET_NAME, Key: r2Key }));
-                }
-              } catch (e2) {}
-            }
-
-            if (r2Res) {
-              try {
-                await appendStreamToArchive(archive, r2Res.Body, { name: entryName });
-                fileAdded = true;
-                summaryRows.push({ code: studentCode, name: studentName, file: `${prefix}_${safeOrigName}`, status: 'Thành công (Cloudflare R2)' });
-              } catch (err) {
-                console.warn(`[Zip Export R2] Lỗi stream file ${r2Key}:`, err.message);
-              }
-            }
-          } else if (fileSource.type === 'cloudinary' && cloudinary) {
-            let publicId = fileSource.publicId;
-            try {
-              let signedUrl = cloudinary.utils.private_download_url(publicId, '', {
-                resource_type: 'raw',
-                type: 'upload'
-              });
-              let cldStream = null;
-              try {
-                cldStream = await getHttpsStream(signedUrl);
-              } catch (cldErr) {
-                // Auto-heal: Tìm file thực tế trên Cloudinary theo mã SV
-                try {
-                  const resCloud = await cloudinary.api.resources({
-                    resource_type: 'raw',
-                    type: 'upload',
-                    prefix: 'educlass_submissions/T14TK01',
-                    max_results: 100
-                  });
-                  const realMatch = (resCloud.resources || []).find(r => studentCode && (r.public_id || '').toUpperCase().includes(studentCode.toUpperCase()));
-                  if (realMatch) {
-                    publicId = realMatch.public_id;
-                    signedUrl = cloudinary.utils.private_download_url(publicId, '', { resource_type: 'raw', type: 'upload' });
-                    cldStream = await getHttpsStream(signedUrl);
-                  }
-                } catch (e3) {}
-              }
-
-              if (cldStream) {
-                await appendStreamToArchive(archive, cldStream, { name: entryName });
-                fileAdded = true;
-                summaryRows.push({ code: studentCode, name: studentName, file: `${prefix}_${safeOrigName}`, status: 'Thành công (Cloudinary)' });
-              }
-            } catch (err) {
-              console.warn(`[Zip Export Cloudinary] Lỗi stream file ${publicId}:`, err.message);
-            }
-          }
-        }
-      }
-
-      // 3. Fallback: Nếu không kéo được file, tạo file Shortcut .url
-      if (!fileAdded && (sub.file.url || sub.link)) {
-        const directUrl = sub.file.url || sub.link;
-        const urlContent = `[InternetShortcut]\nURL=${directUrl}\n\n[ThongTinBàiNộp]\nMSSV=${studentCode}\nHoVaTen=${studentName}\nLop=${cleanClass}\nMon=${cleanSubject}\nBaiTap=${cleanAssignment}\nLinkCloud=${directUrl}\n`;
-        archive.append(Buffer.from(urlContent, 'utf8'), { name: `${folderPath}/${prefix}_LienKetCloud.url` });
-        summaryRows.push({ code: studentCode, name: studentName, file: `${prefix}_LienKetCloud.url`, status: 'Lưu dạng liên kết Cloud' });
-      }
-    } else if (sub.link || sub.content) {
-      const urlContent = `[InternetShortcut]\nURL=${sub.link || ''}\n\n[ThongTinBàiNộp]\nMSSV=${studentCode}\nHoVaTen=${studentName}\nLop=${cleanClass}\nMon=${cleanSubject}\nBaiTap=${cleanAssignment}\nThoiGianNop=${sub.submittedAt || ''}\nLink=${sub.link || ''}\nGhiChu=${sub.content || ''}\n`;
-      archive.append(Buffer.from(urlContent, 'utf8'), { name: `${folderPath}/${prefix}_LienKet.url` });
-      summaryRows.push({ code: studentCode, name: studentName, file: `${prefix}_LienKet.url`, status: 'Lưu dạng liên kết văn bản' });
-    }
-  }
-
-  // Đính kèm file DANH_SACH_NOP_BAI.txt
-  let reportContent = `========================================================================================\n`;
-  reportContent += `BẢNG TỔNG HỢP BÀI NỘP: ${cleanAssignment}\n`;
-  reportContent += `Lớp: ${cleanClass} | Môn: ${cleanSubject} | Thời gian xuất: ${new Date().toLocaleString('vi-VN')}\n`;
-  reportContent += `Tổng số bài nộp: ${summaryRows.length}\n`;
-  reportContent += `========================================================================================\n\n`;
-  reportContent += `STT | MÃ SV     | HỌ VÀ TÊN                | TÊN FILE LƯU TRỮ                                    | TRẠNG THÁI\n`;
-  reportContent += `----+-----------+--------------------------+-----------------------------------------------------+--------------------\n`;
-  summaryRows.forEach((r, idx) => {
-    reportContent += `${String(idx + 1).padStart(3, ' ')} | ${(r.code || '-').padEnd(9, ' ')} | ${(r.name || '-').padEnd(24, ' ')} | ${(r.file || '-').padEnd(51, ' ')} | ${r.status}\n`;
-  });
-  archive.append(Buffer.from(reportContent, 'utf8'), { name: `${folderPath}/DANH_SACH_NOP_BAI.txt` });
-
-  await archive.finalize();
-});
-
-// 8e. Tải toàn bộ bài nộp của TẤT CẢ các lớp/môn dưới dạng file ZIP (Streaming qua Archiver)
-app.get('/api/admin/download-all-submissions-zip', async (req, res) => {
-  const db = readDatabase();
-  const submissions = (db.submissions || []).filter(s => s.file || s.link);
-  if (submissions.length === 0) {
-    return res.status(400).send("Chưa có bài nộp nào trên hệ thống.");
-  }
-
-  const { ZipArchive } = require('archiver');
-  const dateStr = new Date().toISOString().split('T')[0];
-  const zipFileName = `ToanBo_BaiNop_${dateStr}.zip`;
-
-  res.set({
-    'Content-Type': 'application/zip',
-    'Content-Disposition': `attachment; filename="${encodeURIComponent(zipFileName)}"`,
-    'Cache-Control': 'no-cache'
-  });
-
-  const archive = new ZipArchive({ zlib: { level: 1 } });
-  archive.on('error', (err) => {
-    console.error('[Archiver All Submissions Error]:', err.message);
-  });
-  archive.pipe(res);
-
-  for (const sub of submissions) {
-    const asm = (db.assignments || []).find(a => a.id === sub.assignmentId);
-    const cleanClass = sanitizeFolderName(asm ? asm.targetClass : 'Chung');
-    const cleanSubject = sanitizeFolderName(asm ? asm.subject : 'MonHoc');
-    const cleanAssignment = sanitizeFolderName(asm ? asm.title : 'BaiTap');
-    const folderPath = `${cleanClass}/${cleanSubject}/${cleanAssignment}`;
-
-    const student = (db.users || []).find(u => u.id === sub.studentId);
-    const studentCode = student ? (student.studentCode || student.username || '') : '';
-    const studentName = student ? student.name : (sub.studentName || 'HocSinh');
-    const safeStudentName = studentName.replace(/[/\\?%*:|"<>]/g, '_');
-    const prefix = studentCode ? `${studentCode}_${safeStudentName}` : safeStudentName;
-
-    if (sub.file && sub.file.filename) {
-      const origName = sub.file.originalName || sub.file.filename;
-      const safeOrigName = origName.replace(/[/\\?%*:|"<>]/g, '_');
-      const entryName = `${folderPath}/${prefix}_${safeOrigName}`;
-      let fileAdded = false;
-
-      const localPath = path.join(UPLOAD_DIR, sub.file.filename);
-      if (fs.existsSync(localPath)) {
-        try {
-          archive.file(localPath, { name: entryName });
-          fileAdded = true;
-        } catch (e) {}
-      }
-
-      if (!fileAdded) {
-        const fileSource = await resolveFileSource(sub.file.filename, db);
-        if (fileSource) {
-          if (fileSource.type === 'r2' && fileSource.r2Key && r2Client) {
-            try {
-              const cmd = new GetObjectCommand({ Bucket: R2_BUCKET_NAME, Key: fileSource.r2Key });
-              const r2Res = await r2Client.send(cmd);
-              archive.append(r2Res.Body, { name: entryName });
-              fileAdded = true;
-            } catch (err) {}
-          } else if (fileSource.type === 'cloudinary' && fileSource.publicId && cloudinary) {
-            try {
-              const signedUrl = cloudinary.utils.private_download_url(fileSource.publicId, '', {
-                resource_type: 'raw',
-                type: 'upload'
-              });
-              const cldStream = await getHttpsStream(signedUrl);
-              archive.append(cldStream, { name: entryName });
-              fileAdded = true;
-            } catch (err) {}
-          }
-        }
-      }
-
-      if (!fileAdded && (sub.file.url || sub.link)) {
-        const directUrl = sub.file.url || sub.link;
-        const urlContent = `[InternetShortcut]\nURL=${directUrl}\n\n[ThongTinBaiNop]\nMSSV=${studentCode}\nHoVaTen=${studentName}\nLop=${cleanClass}\nMon=${cleanSubject}\nBaiTap=${cleanAssignment}\nLinkCloud=${directUrl}\n`;
-        archive.append(Buffer.from(urlContent, 'utf8'), { name: `${folderPath}/${prefix}_LienKetCloud.url` });
-      }
-    } else if (sub.link || sub.content) {
-      const urlContent = `[InternetShortcut]\nURL=${sub.link || ''}\n\n[ThongTinBaiNop]\nMSSV=${studentCode}\nHoVaTen=${studentName}\nLop=${cleanClass}\nMon=${cleanSubject}\nBaiTap=${cleanAssignment}\nThoiGianNop=${sub.submittedAt || ''}\nLink=${sub.link || ''}\nGhiChu=${sub.content || ''}\n`;
-      archive.append(Buffer.from(urlContent, 'utf8'), { name: `${folderPath}/${prefix}_LienKet.url` });
-    }
-  }
-
-  await archive.finalize();
-});
+// 8e. Đã đóng API tải ZIP toàn hệ thống để tránh tốn băng thông Render
+app.get('/api/admin/download-all-submissions-zip', sendZipDisabledNotice);
 
 // 8d. API lấy URL công khai hỗ trợ xem trước Office & Google Docs
 app.get('/api/server-info', (req, res) => {
@@ -4164,7 +3969,7 @@ app.post('/api/admin/sync-mac', (req, res) => {
       isCloud: true,
       isMac: false,
       message: "Máy chủ hiện đang chạy trên nền tảng đám mây Render (Linux) nên không thể ghi file trực tiếp vào ổ cứng macOS của bạn.",
-      suggestion: "Bạn có thể dùng nút 'Tải Bài Nộp (.ZIP)' để tải toàn bộ bài nộp về máy Mac dạng nén, hoặc mở web tại địa chỉ nội bộ của máy Mac (http://localhost:3000) để chạy lệnh đồng bộ tự động."
+      suggestion: "Bạn có thể truy cập trực tiếp Cloudflare R2 / Cloudinary để tải file (đã gắn sẵn MSSV-HoVaTen ở đầu tên file), hoặc mở web tại máy Mac (http://localhost:3000) để chạy lệnh đồng bộ tự động."
     });
   }
 
