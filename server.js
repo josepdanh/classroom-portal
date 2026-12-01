@@ -414,6 +414,7 @@ async function uploadFileToCloudinary(filePath, originalName, className, subject
 
     const ext = path.extname(originalName || filePath);
     const base = path.basename(originalName || filePath, ext).replace(/[^a-zA-Z0-9_\-\u00C0-\u024F\u1E00-\u1EFF]/g, '_');
+    const cleanFileName = `${base}${ext}`;
     const result = await cloudinary.uploader.upload(filePath, {
       resource_type: 'raw',
       type: 'upload',
@@ -421,7 +422,8 @@ async function uploadFileToCloudinary(filePath, originalName, className, subject
       folder: folder,
       use_filename: true,
       unique_filename: true,
-      filename_override: `${base}${ext}`
+      filename_override: cleanFileName,
+      display_name: cleanFileName
     });
     console.log(`[Cloudinary] ☁️ Đã lưu file lên Cloudinary: ${result.secure_url}`);
     return { url: result.secure_url, key: result.public_id, provider: 'cloudinary' };
