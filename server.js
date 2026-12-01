@@ -16,6 +16,12 @@ function getVietnamNow() {
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const IS_CLOUD_SERVER = Boolean(
+  process.env.RENDER ||
+  process.env.RAILWAY_ENVIRONMENT ||
+  process.env.KOYEB_APP_NAME ||
+  process.env.FLY_APP_NAME
+);
 
 // Thư mục lưu trữ dữ liệu và tệp tin tải lên
 const BASE_DATA_DIR = process.env.EDUCLASS_DATA_DIR || __dirname;
@@ -47,9 +53,9 @@ function sanitizeFolderName(name) {
   return name.trim().replace(/[/\\?%*:|"<>]/g, '_');
 }
 
-// Hàm lưu trữ bài tập cục bộ trên máy Mac (khi chạy server trên Mac)
+// Hàm lưu trữ bài tập cục bộ trên máy Mac (chỉ chạy trên máy cục bộ, bỏ qua trên Cloud để tiết kiệm đĩa)
 function saveSubmissionLocally({ filePath, targetClass, subject, studentName, originalName, assignmentTitle }) {
-  if (!filePath || !fs.existsSync(filePath)) return;
+  if (IS_CLOUD_SERVER || !filePath || !fs.existsSync(filePath)) return;
   try {
     const cleanClass = sanitizeFolderName(targetClass);
     const cleanSubject = sanitizeFolderName(subject);
@@ -99,7 +105,23 @@ app.use(express.static(path.join(__dirname, 'public'), {
     res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
   }
 }));
-// Cho phép truy cập và xem file tải lên trong thư mục uploads
+// Cho phép truy cập file trong thư mục uploads (Ưu tiên chuyển hướng thẳng ra Cloud trên Render để tiết kiệm 100% băng thông)
+app.get('/uploads/:filename', async (req, res, next) => {
+  const { filename } = req.params;
+  const localPath = path.join(UPLOAD_DIR, filename);
+
+  if (!IS_CLOUD_SERVER && fs.existsSync(localPath)) {
+    return next();
+  }
+
+  const db = readDatabase();
+  const fileSource = await resolveFileSource(filename, db, { preferCloud: true });
+  if (fileSource && redirectToCloudSource(res, fileSource, { inline: true })) {
+    return;
+  }
+
+  return next();
+});
 app.use('/uploads', express.static(UPLOAD_DIR));
 
 // Dữ liệu mẫu (Seed Data)
@@ -368,6 +390,16 @@ async function uploadFileToCloudinary(filePath, originalName, className, subject
     console.error('[Cloudinary Lỗi Upload]:', err.message);
     return null;
   }
+}
+
+// Dọn file tạm trên đĩa máy chủ Cloud sau khi đã đẩy lên Cloud Storage thành công
+function cleanupLocalTempOnCloud(filePath, cloudRes) {
+  if (!IS_CLOUD_SERVER || !cloudRes || !cloudRes.url || !filePath) return;
+  try {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  } catch (e) {}
 }
 
 // Hàm tải tệp tin lên đám mây phân luồng theo dung lượng:
@@ -1244,6 +1276,14 @@ app.post('/api/assignments', upload.single('attachment'), async (req, res) => {
         attachment.storageKey = cloudRes.key;
         attachment.provider = cloudRes.provider;
       }
+      saveSubmissionLocally({
+        filePath: req.file.path,
+        targetClass: cleanTargetClass,
+        subject: cleanSubject,
+        studentName: 'DE_BAI',
+        originalName: decodeFileName(req.file.originalname)
+      });
+      cleanupLocalTempOnCloud(req.file.path, cloudRes);
     } catch (e) {
       console.error("[Storage] Lỗi tải file đính kèm đề bài:", e.message);
     }
@@ -1260,17 +1300,6 @@ app.post('/api/assignments', upload.single('attachment'), async (req, res) => {
     attachment,
     createdBy: teacherId || "u_teacher_danh"
   };
-
-  // Lưu bản đề bài cục bộ nếu chạy trên máy Mac
-  if (req.file) {
-    saveSubmissionLocally({
-      filePath: req.file.path,
-      targetClass: cleanTargetClass,
-      subject: cleanSubject,
-      studentName: 'DE_BAI',
-      originalName: decodeFileName(req.file.originalname)
-    });
-  }
 
   db.assignments.unshift(newAssignment);
 
@@ -1709,8 +1738,9 @@ app.post('/api/submissions', upload.single('submissionFile'), async (req, res) =
     };
 
     // Tải ngay lên Cloudflare R2 / Cloudinary lưu trữ đám mây vĩnh viễn (Hỗ trợ tới 100MB)
+    let cloudRes = null;
     try {
-      const cloudRes = await uploadFileToCloud(req.file.path, fileData.originalName, targetClassName, targetSubjectName, req.file.size, assignmentTitle);
+      cloudRes = await uploadFileToCloud(req.file.path, fileData.originalName, targetClassName, targetSubjectName, req.file.size, assignmentTitle);
       if (cloudRes && cloudRes.url) {
         fileData.url = cloudRes.url;
         fileData.storageKey = cloudRes.key;
@@ -1729,6 +1759,7 @@ app.post('/api/submissions', upload.single('submissionFile'), async (req, res) =
       originalName: fileData.originalName,
       assignmentTitle: assignmentTitle
     });
+    cleanupLocalTempOnCloud(req.file.path, cloudRes);
   } else if (link || content) {
     // Nếu học sinh nộp bằng Link (Canva, Figma, Drive...) hoặc Ghi chú:
     // Tạo tệp lối tắt (.url) trên máy Mac để lưu trữ
@@ -2472,6 +2503,7 @@ app.post('/api/lesson-plans', upload.single('attachment'), async (req, res) => {
           attachment.storageKey = cloudRes.key;
           attachment.provider = cloudRes.provider;
         }
+        cleanupLocalTempOnCloud(req.file.path, cloudRes);
       } catch (e) {
         console.error("[Storage] Lỗi tải file đính kèm giáo án:", e.message);
       }
@@ -3372,56 +3404,117 @@ function appendStreamToArchive(archive, stream, entryData) {
   });
 }
 
+// Chuẩn hóa URL chứa ký tự tiếng Việt/khoảng trắng để tránh lỗi header Location khi redirect
+function toSafeRedirectUrl(rawUrl) {
+  if (!rawUrl) return null;
+  try {
+    return new URL(rawUrl).toString();
+  } catch (e) {
+    try {
+      return encodeURI(decodeURI(rawUrl));
+    } catch (e2) {
+      return encodeURI(rawUrl);
+    }
+  }
+}
+
+// Chuyển đổi metadata file (submission/assignment/lessonPlan) sang thông tin Cloud thống nhất
+function toCloudFileSource(fileObj) {
+  if (!fileObj) return null;
+  if (fileObj.provider === 'r2' || (fileObj.url && fileObj.url.includes('r2.dev'))) {
+    const r2Key = fileObj.storageKey || (fileObj.url ? decodeURIComponent(fileObj.url.replace(/^.*r2\.dev\//, '')) : null);
+    return { type: 'r2', r2Key, url: fileObj.url, originalName: fileObj.originalName, size: fileObj.size };
+  }
+  if (fileObj.provider === 'cloudinary' || (fileObj.url && fileObj.url.includes('cloudinary.com'))) {
+    const publicId = fileObj.publicId || fileObj.storageKey || (fileObj.url ? decodeURIComponent(fileObj.url.replace(/^.*\/upload\/(v\d+\/)?/, '')) : null);
+    return { type: 'cloudinary', publicId, url: fileObj.url, originalName: fileObj.originalName, size: fileObj.size };
+  }
+  if (fileObj.url) {
+    return { type: 'external', url: fileObj.url, originalName: fileObj.originalName, size: fileObj.size };
+  }
+  return null;
+}
+
+// Chuyển hướng thẳng sang Cloudflare R2 / Cloudinary (0% tốn băng thông máy chủ Render)
+function redirectToCloudSource(res, fileSource, { inline = false } = {}) {
+  if (!fileSource) return false;
+
+  if (fileSource.type === 'r2') {
+    const r2Target = fileSource.r2Key
+      ? `${R2_PUBLIC_DOMAIN.replace(/\/$/, '')}/${encodeURI(fileSource.r2Key)}`
+      : toSafeRedirectUrl(fileSource.url);
+    if (r2Target) {
+      res.redirect(r2Target);
+      return true;
+    }
+  }
+
+  if (fileSource.type === 'cloudinary') {
+    if (inline && fileSource.url) {
+      const safeUrl = toSafeRedirectUrl(fileSource.url);
+      if (safeUrl) {
+        res.redirect(safeUrl);
+        return true;
+      }
+    }
+    if (fileSource.publicId && cloudinary) {
+      try {
+        const signedUrl = cloudinary.utils.private_download_url(fileSource.publicId, '', {
+          resource_type: 'raw',
+          type: 'upload'
+        });
+        res.redirect(signedUrl);
+        return true;
+      } catch (cldErr) {
+        console.error('[Download Cloudinary Error]:', cldErr.message);
+      }
+    }
+  }
+
+  if (fileSource.url) {
+    const safeUrl = toSafeRedirectUrl(fileSource.url);
+    if (safeUrl) {
+      res.redirect(safeUrl);
+      return true;
+    }
+  }
+
+  return false;
+}
+
 // Hàm hỗ trợ tìm kiếm nguồn lưu trữ thực tế của file (Local, Cloudflare R2 hoặc Cloudinary)
-async function resolveFileSource(filename, db) {
+async function resolveFileSource(filename, db, { preferCloud = IS_CLOUD_SERVER } = {}) {
   if (!filename) return null;
   const decodedName = decodeURIComponent(filename);
   const cleanBase = filename.replace(/\.[^/.]+$/, "").replace(/^\d+_/, "");
 
-  // 0. File vật lý cục bộ
+  // 0. Nếu chạy cục bộ (không ưu tiên Cloud), ưu tiên file vật lý trên ổ cứng trước
   const localPath = path.join(UPLOAD_DIR, filename);
-  if (fs.existsSync(localPath)) {
+  if (!preferCloud && fs.existsSync(localPath)) {
     return { type: 'local', filePath: localPath };
   }
 
   // 1. Tìm chính xác trong submissions
   for (const s of (db.submissions || [])) {
     if (s.file && (s.file.filename === filename || s.file.originalName === filename || s.file.filename === decodedName || s.file.originalName === decodedName)) {
-      if (s.file.provider === 'r2' || (s.file.url && s.file.url.includes('r2.dev'))) {
-        const r2Key = s.file.storageKey || (s.file.url ? decodeURIComponent(s.file.url.replace(/^.*r2\.dev\//, '')) : null);
-        return { type: 'r2', r2Key, url: s.file.url, originalName: s.file.originalName, size: s.file.size };
-      }
-      if (s.file.provider === 'cloudinary' || (s.file.url && s.file.url.includes('cloudinary.com'))) {
-        const publicId = s.file.publicId || s.file.storageKey || (s.file.url ? decodeURIComponent(s.file.url.replace(/^.*\/upload\/(v\d+\/)?/, '')) : null);
-        return { type: 'cloudinary', publicId, url: s.file.url, originalName: s.file.originalName, size: s.file.size };
-      }
-      if (s.file.url) {
-        return { type: 'external', url: s.file.url, originalName: s.file.originalName, size: s.file.size };
-      }
+      const src = toCloudFileSource(s.file);
+      if (src) return src;
     }
   }
 
   // 2. Tìm chính xác trong assignments (file đính kèm đề bài)
   for (const a of (db.assignments || [])) {
     if (a.attachment && (a.attachment.filename === filename || a.attachment.originalName === filename || a.attachment.filename === decodedName || a.attachment.originalName === decodedName)) {
-      if (a.attachment.provider === 'r2' || (a.attachment.url && a.attachment.url.includes('r2.dev'))) {
-        const r2Key = a.attachment.storageKey || (a.attachment.url ? decodeURIComponent(a.attachment.url.replace(/^.*r2\.dev\//, '')) : null);
-        return { type: 'r2', r2Key, url: a.attachment.url, originalName: a.attachment.originalName };
-      }
-      if (a.attachment.provider === 'cloudinary' || (a.attachment.url && a.attachment.url.includes('cloudinary.com'))) {
-        const publicId = a.attachment.publicId || a.attachment.storageKey || (a.attachment.url ? decodeURIComponent(a.attachment.url.replace(/^.*\/upload\/(v\d+\/)?/, '')) : null);
-        return { type: 'cloudinary', publicId, url: a.attachment.url, originalName: a.attachment.originalName };
-      }
-      if (a.attachment.url) {
-        return { type: 'external', url: a.attachment.url, originalName: a.attachment.originalName };
-      }
+      const src = toCloudFileSource(a.attachment);
+      if (src) return src;
     }
   }
 
   // 2b. Tìm trong giáo án điện tử
   for (const lp of (db.lessonPlans || [])) {
     if (lp.attachment && (lp.attachment.filename === filename || lp.attachment.originalName === filename || lp.attachment.filename === decodedName || lp.attachment.originalName === decodedName)) {
-      if (lp.attachment.url) return { type: 'external', url: lp.attachment.url, originalName: lp.attachment.originalName };
+      const src = toCloudFileSource(lp.attachment);
+      if (src) return src;
     }
   }
 
@@ -3431,14 +3524,8 @@ async function resolveFileSource(filename, db) {
       if (s.file) {
         const match = (s.file.filename && s.file.filename.includes(cleanBase)) || (s.file.originalName && s.file.originalName.includes(cleanBase)) || (s.file.url && s.file.url.includes(cleanBase));
         if (match) {
-          if (s.file.provider === 'r2' || (s.file.url && s.file.url.includes('r2.dev'))) {
-            const r2Key = s.file.storageKey || (s.file.url ? decodeURIComponent(s.file.url.replace(/^.*r2\.dev\//, '')) : null);
-            return { type: 'r2', r2Key, url: s.file.url, originalName: s.file.originalName, size: s.file.size };
-          }
-          if (s.file.provider === 'cloudinary' || (s.file.url && s.file.url.includes('cloudinary.com'))) {
-            const publicId = s.file.publicId || s.file.storageKey || (s.file.url ? decodeURIComponent(s.file.url.replace(/^.*\/upload\/(v\d+\/)?/, '')) : null);
-            return { type: 'cloudinary', publicId, url: s.file.url, originalName: s.file.originalName, size: s.file.size };
-          }
+          const src = toCloudFileSource(s.file);
+          if (src) return src;
         }
       }
     }
@@ -3480,12 +3567,17 @@ async function resolveFileSource(filename, db) {
     } catch (e) {}
   }
 
+  // 6. Fallback cuối cùng về file cục bộ nếu có
+  if (fs.existsSync(localPath)) {
+    return { type: 'local', filePath: localPath };
+  }
+
   return null;
 }
 
 // Hàm hỗ trợ tìm kiếm URL đám mây của file
 async function findCloudUrlForFile(filename, db) {
-  const source = await resolveFileSource(filename, db);
+  const source = await resolveFileSource(filename, db, { preferCloud: true });
   if (!source) return null;
   if (source.type === 'cloudinary' && source.publicId && cloudinary) {
     return cloudinary.utils.private_download_url(source.publicId, '', { resource_type: 'raw', type: 'upload' });
@@ -3493,46 +3585,30 @@ async function findCloudUrlForFile(filename, db) {
   if (source.type === 'r2' && source.r2Key) {
     return `${R2_PUBLIC_DOMAIN.replace(/\/$/, '')}/${encodeURI(source.r2Key)}`;
   }
-  return source.url || null;
+  return toSafeRedirectUrl(source.url);
 }
 
-// 8. Tải tệp tin (Tối ưu hóa: Stream trực tiếp từ R2 hoặc Signed Private URL từ Cloudinary)
+// 8. Tải tệp tin (Ưu tiên chuyển hướng thẳng sang R2 / Cloudinary để tiết kiệm 100% băng thông máy chủ)
 app.get('/api/download/:filename', async (req, res) => {
   const { filename } = req.params;
   const downloadName = req.query.name || filename;
   const filePath = path.join(UPLOAD_DIR, filename);
 
-  // 1. Nếu có file vật lý trên ổ cứng cục bộ
-  if (fs.existsSync(filePath)) {
+  if (!IS_CLOUD_SERVER && fs.existsSync(filePath)) {
     return res.download(filePath, downloadName);
   }
 
   const db = readDatabase();
-  const fileSource = await resolveFileSource(filename, db);
+  const fileSource = await resolveFileSource(filename, db, { preferCloud: true });
 
-  if (fileSource) {
-    // 2. File trên Cloudflare R2 -> Chuyển hướng trực tiếp sang R2 Public URL (Tiết kiệm 100% băng thông máy chủ)
-    if (fileSource.type === 'r2' && fileSource.r2Key) {
-      const publicUrl = `${R2_PUBLIC_DOMAIN.replace(/\/$/, '')}/${encodeURI(fileSource.r2Key)}`;
-      return res.redirect(publicUrl);
+  if (fileSource && fileSource.type !== 'local') {
+    if (redirectToCloudSource(res, fileSource, { inline: false })) {
+      return;
     }
+  }
 
-    // 3. File trên Cloudinary -> Chuyển hướng sang Signed Private URL bảo mật
-    if (fileSource.type === 'cloudinary' && fileSource.publicId && cloudinary) {
-      try {
-        const signedUrl = cloudinary.utils.private_download_url(fileSource.publicId, '', {
-          resource_type: 'raw',
-          type: 'upload'
-        });
-        return res.redirect(signedUrl);
-      } catch (cldErr) {
-        console.error('[Download Cloudinary Error]:', cldErr.message);
-      }
-    }
-
-    if (fileSource.url) {
-      return res.redirect(fileSource.url);
-    }
+  if (fs.existsSync(filePath)) {
+    return res.download(filePath, downloadName);
   }
 
   // Trang thông báo thân thiện giải thích nếu tệp tin bị xoá trên ổ cứng tạm
@@ -3570,7 +3646,7 @@ app.get('/api/download/:filename', async (req, res) => {
   `);
 });
 
-// 8a. Tải tệp tin theo ID bài nộp (Đảm bảo chính xác 100% không bao giờ nhầm lẫn)
+// 8a. Tải tệp tin theo ID bài nộp (Ưu tiên chuyển hướng thẳng ra Cloud để tiết kiệm 100% băng thông)
 app.get('/api/download-submission/:id', async (req, res) => {
   const { id } = req.params;
   const db = readDatabase();
@@ -3580,88 +3656,44 @@ app.get('/api/download-submission/:id', async (req, res) => {
   }
 
   const downloadName = req.query.name || sub.file.originalName || sub.file.filename;
+  const filePath = sub.file.filename ? path.join(UPLOAD_DIR, sub.file.filename) : null;
 
-  // 1. Kiểm tra file cục bộ
-  if (sub.file.filename) {
-    const filePath = path.join(UPLOAD_DIR, sub.file.filename);
-    if (fs.existsSync(filePath)) {
-      return res.download(filePath, downloadName);
-    }
+  if (!IS_CLOUD_SERVER && filePath && fs.existsSync(filePath)) {
+    return res.download(filePath, downloadName);
   }
 
-  // 2. Chuyển hướng trực tiếp sang Cloudflare R2 URL (Tiết kiệm 100% băng thông máy chủ)
-  if (sub.file.provider === 'r2' || (sub.file.url && sub.file.url.includes('r2.dev'))) {
-    if (sub.file.url) {
-      return res.redirect(sub.file.url);
-    }
-    const r2Key = sub.file.storageKey || (sub.file.url ? decodeURIComponent(sub.file.url.replace(/^.*r2\.dev\//, '')) : null);
-    if (r2Key) {
-      return res.redirect(`${R2_PUBLIC_DOMAIN.replace(/\/$/, '')}/${encodeURI(r2Key)}`);
-    }
+  const cloudSource = toCloudFileSource(sub.file);
+  if (cloudSource && redirectToCloudSource(res, cloudSource, { inline: false })) {
+    return;
   }
 
-  // 3. Chuyển hướng sang Signed URL Cloudinary
-  if (sub.file.provider === 'cloudinary' || (sub.file.url && sub.file.url.includes('cloudinary.com'))) {
-    const publicId = sub.file.publicId || sub.file.storageKey || (sub.file.url ? decodeURIComponent(sub.file.url.replace(/^.*\/upload\/(v\d+\/)?/, '')) : null);
-    if (publicId && cloudinary) {
-      try {
-        const signedUrl = cloudinary.utils.private_download_url(publicId, '', {
-          resource_type: 'raw',
-          type: 'upload'
-        });
-        return res.redirect(signedUrl);
-      } catch (err) {
-        console.error('[Download Sub Cloudinary Error]:', err.message);
-      }
-    }
-  }
-
-  if (sub.file.url) {
-    return res.redirect(sub.file.url);
+  if (filePath && fs.existsSync(filePath)) {
+    return res.download(filePath, downloadName);
   }
 
   return res.redirect(`/api/download/${encodeURIComponent(sub.file.filename || sub.file.originalName)}?name=${encodeURIComponent(downloadName)}`);
 });
 
-// 8b. Xem nội dung file trực tiếp trên Web (Xem Inline / Preview)
+// 8b. Xem nội dung file trực tiếp trên Web (Chuyển hướng thẳng sang Cloud URL, không stream qua Render)
 app.get('/api/raw-file/:filename', async (req, res) => {
   const { filename } = req.params;
   const filePath = path.join(UPLOAD_DIR, filename);
 
-  if (fs.existsSync(filePath)) {
+  if (!IS_CLOUD_SERVER && fs.existsSync(filePath)) {
     return res.sendFile(filePath);
   }
 
   const db = readDatabase();
-  const fileSource = await resolveFileSource(filename, db);
+  const fileSource = await resolveFileSource(filename, db, { preferCloud: true });
 
-  if (fileSource) {
-    if (fileSource.type === 'r2' && fileSource.r2Key && r2Client) {
-      try {
-        const cmd = new GetObjectCommand({
-          Bucket: R2_BUCKET_NAME,
-          Key: fileSource.r2Key
-        });
-        const r2Res = await r2Client.send(cmd);
-        if (r2Res.ContentType) res.setHeader('Content-Type', r2Res.ContentType);
-        if (r2Res.ContentLength) res.setHeader('Content-Length', r2Res.ContentLength);
-        return r2Res.Body.pipe(res);
-      } catch (e) {}
+  if (fileSource && fileSource.type !== 'local') {
+    if (redirectToCloudSource(res, fileSource, { inline: true })) {
+      return;
     }
+  }
 
-    if (fileSource.type === 'cloudinary' && fileSource.publicId && cloudinary) {
-      try {
-        const signedUrl = cloudinary.utils.private_download_url(fileSource.publicId, '', {
-          resource_type: 'raw',
-          type: 'upload'
-        });
-        return res.redirect(signedUrl);
-      } catch (e) {}
-    }
-
-    if (fileSource.url) {
-      return res.redirect(fileSource.url);
-    }
+  if (fs.existsSync(filePath)) {
+    return res.sendFile(filePath);
   }
 
   return res.status(404).send("Tệp tin không tồn tại trên hệ thống.");

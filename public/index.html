@@ -2535,7 +2535,7 @@
 
     function switchOfficeViewer(engine) {
       const { filename, publicUrl } = currentPreviewState;
-      const filePublicUrl = `${publicUrl}/uploads/${filename}`;
+      const filePublicUrl = `${publicUrl}/uploads/${encodeURIComponent(filename)}`;
       const iframe = document.getElementById('preview-iframe');
       const btnMs = document.getElementById('btn-viewer-office');
       const btnGoogle = document.getElementById('btn-viewer-google');
